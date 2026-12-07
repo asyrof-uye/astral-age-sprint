@@ -19,7 +19,7 @@ or characters), and the synth-pad score is synthesised by the same program
   540×960 @ 24 fps, pipes to ffmpeg for the 1080×1920 upscale and AAC
   audio). Run: `python3 generate_video.py`
 - `audio.wav` — the synthesised score (pad drone + pentatonic arpeggio),
-  written by `generate_video.py`
+  written by the v1 program and reused unchanged by v2 (never rewritten)
 - `main.py` — stdlib-only entrypoint: copies `keyframes.jpg` to
   `/output/entry.png` and prints that path
 
@@ -27,9 +27,18 @@ or characters), and the synth-pad score is synthesised by the same program
 
 1. Hook — traveller on a chrome ridge, a sigil ignites above a raised hand
 2. Chrome temple — floating octahedrons around a glowing portal arch
-3. Sigil constellation — a giant rotating rune wheel in the sky
+3. Sigil constellation — a triangular constellation seal fills the sky
+   (the wheel appears ONLY in the bookend shots 1 and 8)
 4. Star bridge — the traveller crosses a luminous arc over a nebula sea
-5. The Oracle — a huge ringed chrome sphere with an eye-sigil
-6. Transformation — swirling energy, orbiting sigils, light burst
-7. Return — traveller with a glowing staff under twin moons
+5. The Oracle — a huge ringed chrome sphere with an eye-sigil, layered
+   glow halos, fanning rays, orbiting shards, crystal ridge, and a large
+   kneeling traveller
+6. Transformation — swirling energy, four different orbiting sigils
+   (spiral, hexagram, crescent, diamond), light burst peaking mid-shot
+7. Return — traveller with a glowing staff under twin moons, five chrome
+   spires, drifting mist, foreground rocks
 8. Closing — the opening shot echoed, traveller and sigil return
+
+The traveller wears one identifying mark in every shot: a small gold
+crescent clasp at the cloak's neck, plus a glowing gold tip on his staff
+where he carries one (shots 2, 4, 7).

@@ -1,735 +1,833 @@
 #!/usr/bin/env python3
-"""ASTRAL AGE — One Minute of Star Magic.
-Original 80s New Age space-magic fantasy pilot, rendered frame by frame
-with numpy + PIL (deterministic, seeded) and encoded with ffmpeg.
-1080x1920 vertical, 24 fps, 60 s, 8 shots of 7.5 s.
+"""ASTRAL AGE — One Minute of Star Magic (fix round v2).
+
+Draws the 60 s vertical pilot (1080x1920, 24 fps, 8 scenes x 7.5 s) with
+numpy + PIL, seeded and fully deterministic, then pipes raw frames to
+ffmpeg for the 1080x1920 upscale and muxes the pre-existing synthesised
+score (audio.wav, kept unchanged — this program never writes it).
+
+Fixes vs v1 (targeting the unanimous CHARACTERS/VISUALS criticism):
+  1. Sigils varied — the golden wheel survives ONLY in the bookend shots
+     1 and 8. Shot 3 gets a triangular constellation seal, shot 5 an
+     eye-sigil (no wheel rim), shot 6 four different sigils (spiral,
+     hexagram, crescent, diamond).
+  2. Shot 5 (Oracle) densified — foreground ridge with crystal shards,
+     orbiting chrome shards, denser stars, light rays fanning from behind
+     the sphere, kneeling traveller ~1.5x larger.
+  3. Shot 7 (return) densified — drifting mist bands, two extra chrome
+     spires, foreground rock silhouettes, more stars, larger traveller
+     with a clearly visible glowing staff.
+  4. Traveller mark — a small gold crescent clasp at the cloak's neck in
+     every shot he appears in, plus a glowing gold staff tip where he
+     carries a staff (shots 2, 4, 7).
+  5. Glow depth at the peaks — layered nested halos behind the Oracle
+     sphere (shot 5) and the transformation burst (shot 6), plus a bloom
+     halo around the brightest sigil in each.
+
+Run:  python3 generate_video.py   (from the repository root)
+Writes video.mp4 next to this script.  keyframes.jpg is made afterwards
+with the exact ffmpeg/ffprobe/awk commands from RULES.txt.
 """
-import math, os, random, subprocess, sys
+
+import math
+import os
+import subprocess
+import sys
+
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-W, H = 576, 1024          # render size (overscan); ffmpeg upscales to 1080x1920
-VW, VH = 540, 960         # camera window
+HERE = os.path.dirname(os.path.abspath(__file__))
+W, H = 540, 960
 FPS = 24
 DUR = 60.0
-NFRAMES = int(FPS * DUR)
-NSHOTS = 8
-SHOT_LEN = DUR / NSHOTS    # 7.5 s
+SCENE = 7.5
+FRAMES = int(DUR * FPS)          # 1440
+FADE = 0.6                       # crossfade between scenes, seconds
+SEED = 20261207
 
-GOLD = (255, 214, 138)
-CYAN = (120, 230, 255)
-MAGENTA = (255, 110, 200)
-VIOLET = (150, 110, 255)
-INK = (13, 10, 36)
+# ---------------------------------------------------------------- palette
+GOLD = (233, 190, 90, 255)
+GOLD_SOFT = (233, 190, 90, 170)
+CYAN = (126, 224, 220, 255)
+PINK = (244, 178, 205, 255)
+CREAM = (250, 232, 190, 255)
+CLOAK = (18, 13, 32, 255)
+FACE = (6, 4, 14, 255)
+RIDGE_COL = (10, 8, 22, 255)
+CHROME_LT = (238, 242, 248, 255)
+CHROME_DK = (150, 160, 180, 255)
+WHITE = (255, 255, 255, 255)
 
-# ---------------------------------------------------------------- easing
-def clamp(x, a=0.0, b=1.0):
-    return a if x < a else b if x > b else x
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+TITLE_FONT = ImageFont.truetype(os.path.join(FONT_DIR, "DejaVuSerif-Bold.ttf"), 44)
+SUB_FONT = ImageFont.truetype(os.path.join(FONT_DIR, "DejaVuSerif.ttf"), 19)
+SMALL_FONT = ImageFont.truetype(os.path.join(FONT_DIR, "DejaVuSerif.ttf"), 17)
+TINY_FONT = ImageFont.truetype(os.path.join(FONT_DIR, "DejaVuSerif.ttf"), 15)
 
-def ease_in_out(x):
-    x = clamp(x)
-    return x * x * (3 - 2 * x)
+# ---------------------------------------------------------------- helpers
+def ss(x):
+    """Smoothstep clamp 0..1."""
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
 
-def ease_out(x):
-    x = clamp(x)
-    return 1 - (1 - x) * (1 - x)
 
-def ease_in(x):
-    x = clamp(x)
-    return x * x
+def lerp(a, b, u):
+    return a + (b - a) * u
 
-def smooth(x):
-    return x * x * (3 - 2 * x)
 
-def bez2(p0, p1, p2, t):
-    """Quadratic bezier point."""
-    u = 1 - t
-    return (u*u*p0[0] + 2*u*t*p1[0] + t*t*p2[0],
-            u*u*p0[1] + 2*u*t*p1[1] + t*t*p2[1])
+def fade_alpha(layer, a):
+    """Scale an RGBA layer's alpha channel by a (0..1), in place."""
+    al = layer.split()[3].point(lambda v: int(v * a))
+    layer.putalpha(al)
+    return layer
 
-def bez2_tangent(p0, p1, p2, t):
-    u = 1 - t
-    return (2*u*(p1[0]-p0[0]) + 2*t*(p2[0]-p1[0]),
-            2*u*(p1[1]-p0[1]) + 2*t*(p2[1]-p1[1]))
 
-# ---------------------------------------------------------------- gradients
-def vgrad(w, h, stops):
-    """Vertical gradient. stops: list of (pos0..1, (r,g,b))."""
-    ys = np.linspace(0, 1, h, dtype=np.float32)
-    arr = np.zeros((h, w, 3), dtype=np.float32)
-    for c in range(3):
-        vals = np.array([s[1][c] for s in stops], dtype=np.float32)
-        pos = np.array([s[0] for s in stops], dtype=np.float32)
-        arr[:, :, c] = np.interp(ys, pos, vals)[:, None]
-    return Image.fromarray(arr.astype(np.uint8), "RGB")
+_GLOW_CACHE = {}
 
-def radial_glow(size, color, inner_alpha=255):
-    """Soft radial glow disc, RGBA."""
-    s = size
-    yy, xx = np.mgrid[0:s, 0:s].astype(np.float32)
-    cx = cy = s / 2.0
-    r = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) / (s / 2.0)
-    a = np.clip(1 - r, 0, 1) ** 2.2 * inner_alpha
-    img = np.zeros((s, s, 4), dtype=np.uint8)
-    img[..., 0], img[..., 1], img[..., 2] = color
-    img[..., 3] = a.astype(np.uint8)
-    return Image.fromarray(img, "RGBA")
 
-# ---------------------------------------------------------------- nebula
-def nebula_layer(seed, w, h, palette, nblobs=46):
-    """Soft cloudy nebula on transparent layer."""
-    rng = random.Random(seed)
-    small = Image.new("RGBA", (w // 3, h // 3), (0, 0, 0, 0))
-    d = ImageDraw.Draw(small)
-    for _ in range(nblobs):
-        x = rng.uniform(0, small.width)
-        y = rng.uniform(0, small.height)
-        rx = rng.uniform(18, 70)
-        ry = rng.uniform(10, 42)
-        col = rng.choice(palette)
-        a = rng.randint(28, 70)
-        d.ellipse([x - rx, y - ry, x + rx, y + ry], fill=col + (a,))
-    small = small.filter(ImageFilter.GaussianBlur(14))
-    return small.resize((w, h), Image.BICUBIC)
+def get_glow(color, size, power=2.0):
+    """Radial-falloff glow sprite (cached). color is an RGB tuple."""
+    key = (color, size, power)
+    spr = _GLOW_CACHE.get(key)
+    if spr is not None:
+        return spr
+    r = size // 2
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    dist = np.sqrt((xx - r) ** 2 + (yy - r) ** 2) / max(r, 1)
+    a = np.clip(1.0 - dist, 0.0, 1.0) ** power * 255.0
+    arr = np.zeros((size, size, 4), dtype=np.uint8)
+    arr[:, :, 0] = color[0]
+    arr[:, :, 1] = color[1]
+    arr[:, :, 2] = color[2]
+    arr[:, :, 3] = a.astype(np.uint8)
+    spr = Image.fromarray(arr, "RGBA")
+    _GLOW_CACHE[key] = spr
+    return spr
 
-def make_stars(seed, n, w, h, ymax=None):
-    rng = random.Random(seed)
-    stars = []
-    for _ in range(n):
-        stars.append((rng.uniform(0, w), rng.uniform(0, ymax or h),
-                      rng.uniform(0.6, 2.2), rng.uniform(0, 6.28),
-                      rng.choice([(255, 255, 255), (200, 225, 255),
-                                  (255, 230, 190), (190, 240, 255)])))
-    return stars
 
-def draw_stars(img, stars, t, base_alpha=200):
-    """Draw twinkling stars via an RGBA overlay (alpha-safe on RGB base)."""
-    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(overlay)
-    for (x, y, r, ph, col) in stars:
-        tw = 0.55 + 0.45 * math.sin(t * 1.7 + ph)
-        a = int(base_alpha * tw)
-        if r > 1.6:
-            d.line([x - r * 2.2, y, x + r * 2.2, y], fill=col + (int(a * 0.45),), width=1)
-            d.line([x, y - r * 2.2, x, y + r * 2.2], fill=col + (int(a * 0.45),), width=1)
-        d.ellipse([x - r, y - r, x + r, y + r], fill=col + (a,))
-    base = img.convert("RGBA")
-    base.alpha_composite(overlay)
-    return base.convert("RGB")
+def paste_glow(img, cx, cy, color, size, power=2.0, alpha=1.0):
+    spr = get_glow(color, size, power)
+    if alpha < 1.0:
+        spr = spr.copy()
+        fade_alpha(spr, alpha)
+    img.alpha_composite(spr, (int(cx - size // 2), int(cy - size // 2)))
 
-# ---------------------------------------------------------------- chrome
-def chrome_sphere(size, tint=(210, 225, 255)):
-    """Pre-rendered chrome sphere with specular highlight, RGBA."""
-    s = size
-    yy, xx = np.mgrid[0:s, 0:s].astype(np.float32)
-    cx = cy = s / 2.0
-    dx = (xx - cx) / (s / 2.0)
-    dy = (yy - cy) / (s / 2.0)
-    r2 = dx * dx + dy * dy
-    mask = r2 <= 1.0
-    # vertical metallic gradient + fresnel rim
-    base = 0.25 + 0.75 * np.clip(1 - dy * 0.5 - 0.2, 0, 1)
-    spec = np.exp(-(((dx - 0.38) ** 2 + (dy + 0.42) ** 2) / 0.045))
-    rim = np.clip((np.sqrt(np.clip(r2, 0, 1)) - 0.82) / 0.18, 0, 1) ** 2
-    shade = np.clip(base + spec * 0.9 + rim * 0.35 - 0.12, 0, 1.15)
-    img = np.zeros((s, s, 4), dtype=np.uint8)
-    for c in range(3):
-        img[..., c] = np.clip(shade * tint[c], 0, 255).astype(np.uint8)
-    img[..., 3] = (mask * 255).astype(np.uint8)
-    # soft edge
-    out = Image.fromarray(img, "RGBA")
-    return out
 
-def chrome_poly(img, pts, light_from="left"):
-    """Flat chrome polygon: vertical silver gradient clipped to the polygon."""
-    mask = Image.new("L", img.size, 0)
-    ImageDraw.Draw(mask).polygon(pts, fill=255)
-    grad = np.zeros((img.size[1], img.size[0], 3), dtype=np.uint8)
-    ys = np.linspace(0, 1, img.size[1])
-    top = np.array([235, 242, 255], dtype=np.float32)
-    mid = np.array([140, 155, 190], dtype=np.float32)
-    bot = np.array([70, 80, 120], dtype=np.float32)
-    col = np.where((ys < 0.5)[:, None],
-                   top + (mid - top) * (ys / 0.5)[:, None],
-                   mid + (bot - mid) * ((ys - 0.5) / 0.5)[:, None])
-    grad[:] = col[:, None, :].astype(np.uint8)
-    gimg = Image.fromarray(grad, "RGB")
-    img.paste(gimg, (0, 0), mask)
+_SPHERE_CACHE = {}
+
+
+def get_sphere(size):
+    """Chrome sphere sprite with an offset specular highlight (cached)."""
+    spr = _SPHERE_CACHE.get(size)
+    if spr is not None:
+        return spr
+    r = size // 2
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    x = (xx - r) / r
+    y = (yy - r) / r
+    rr = np.sqrt(x * x + y * y)
+    mask = np.clip(1.0 - (rr - 0.96) / 0.04, 0.0, 1.0)
+    base = 0.42 + 0.38 * (1.0 - np.clip(rr, 0.0, 1.0) ** 1.5)
+    spec = np.exp(-(((x + 0.38) ** 2 + (y + 0.38) ** 2) / 0.09))
+    v = np.clip(base + spec * 0.75, 0.0, 1.0)
+    dark = np.array([64, 70, 92], dtype=np.float32)
+    light = np.array([244, 247, 252], dtype=np.float32)
+    rgb = dark[None, None, :] * (1.0 - v[:, :, None]) + light[None, None, :] * v[:, :, None]
+    arr = np.zeros((size, size, 4), dtype=np.uint8)
+    arr[:, :, :3] = rgb.astype(np.uint8)
+    arr[:, :, 3] = (mask * 255).astype(np.uint8)
+    spr = Image.fromarray(arr, "RGBA")
+    _SPHERE_CACHE[size] = spr
+    return spr
+
+
+def paste_sphere(img, cx, cy, r):
+    spr = get_sphere(int(r * 2))
+    img.alpha_composite(spr, (int(cx - r), int(cy - r)))
+
+
+def make_sky(top, bottom, seed, nstars=100, blobs=()):
+    """Vertical gradient + soft nebula blobs + seeded starfield."""
+    rng = np.random.RandomState(seed)
+    grad = np.zeros((H, W, 3), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None, None]
+    top_a = np.array(top, dtype=np.float32)
+    bot_a = np.array(bottom, dtype=np.float32)
+    grad[:] = top_a[None, None, :] * (1.0 - t) + bot_a[None, None, :] * t
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    for (cx, cy, r, col, amp) in blobs:
+        d2 = ((xx - cx) ** 2 + (yy - cy) ** 2) / (r * r)
+        fall = np.exp(-d2 * 2.0) * amp
+        for ch in range(3):
+            grad[:, :, ch] += fall * col[ch]
+    img = Image.fromarray(np.clip(grad, 0, 255).astype(np.uint8), "RGB").convert("RGBA")
     d = ImageDraw.Draw(img)
-    d.line(pts + [pts[0]], fill=(255, 255, 255, 160), width=2)
+    for _ in range(nstars):
+        x = int(rng.randint(0, W))
+        y = int(rng.randint(0, int(H * 0.92)))
+        r = int(rng.choice([1, 1, 1, 2, 2, 3]))
+        b = int(rng.randint(140, 255))
+        col = [(255, 255, 255), (255, 240, 200), (200, 230, 255)][int(rng.randint(0, 3))]
+        d.ellipse([x - r, y - r, x + r, y + r], fill=col + (b,))
+        if r >= 3:
+            d.line([x - r * 3, y, x + r * 3, y], fill=col + (110,))
+            d.line([x, y - r * 3, x, y + r * 3], fill=col + (110,))
     return img
 
-# ---------------------------------------------------------------- sigil
-def make_sigil(size, seed=7, color=GOLD, accent=CYAN):
-    """Glowing rune wheel, RGBA."""
-    s = size
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    c = s / 2.0
-    R = s * 0.46
-    rng = random.Random(seed)
-    d.ellipse([c - R, c - R, c + R, c + R], outline=color + (255,), width=4)
-    d.ellipse([c - R * 0.78, c - R * 0.78, c + R * 0.78, c + R * 0.78],
-              outline=color + (200,), width=2)
-    d.ellipse([c - R * 0.30, c - R * 0.30, c + R * 0.30, c + R * 0.30],
-              outline=accent + (220,), width=3)
-    for k in range(8):
-        a = k * math.pi / 4 + 0.12
-        x1, y1 = c + math.cos(a) * R * 0.30, c + math.sin(a) * R * 0.30
-        x2, y2 = c + math.cos(a) * R * 0.78, c + math.sin(a) * R * 0.78
-        d.line([x1, y1, x2, y2], fill=color + (220,), width=3)
-        # rune tick near the rim
-        mx, my = c + math.cos(a) * R * 0.90, c + math.sin(a) * R * 0.90
-        r = 7
-        d.ellipse([mx - r, my - r, mx + r, my + r], fill=accent + (255,))
-    for k in range(8):
-        a = k * math.pi / 4 + math.pi / 8
-        x1, y1 = c + math.cos(a) * R * 0.55, c + math.sin(a) * R * 0.55
-        x2, y2 = c + math.cos(a + 0.35) * R * 0.62, c + math.sin(a + 0.35) * R * 0.62
-        d.line([x1, y1, x2, y2], fill=color + (160,), width=2)
-    # centre star
-    for k in range(5):
-        a = -math.pi / 2 + k * 2 * math.pi / 5
-        x, y = c + math.cos(a) * R * 0.22, c + math.sin(a) * R * 0.22
-        a2 = a + 2 * math.pi / 5
-        x2, y2 = c + math.cos(a2) * R * 0.22, c + math.sin(a2) * R * 0.22
-        d.line([x, y, x2, y2], fill=accent + (230,), width=3)
-    return img
 
-def add_glow(img, layer, blur=18, strength=1.0):
-    """Screen-add a blurred copy of `layer` onto `img` (both RGBA/RGB)."""
-    glow = layer.filter(ImageFilter.GaussianBlur(blur))
-    if strength != 1.0:
-        a = glow.split()[3].point(lambda v: int(v * strength))
-        glow.putalpha(a)
-    base = img.convert("RGBA")
-    base.alpha_composite(glow)
-    return base.convert("RGB")
-
-# ---------------------------------------------------------------- traveller
-def traveller_figure(scale=1.0, arm="down", staff=False, cloak_sway=0.0):
-    """Hooded traveller silhouette, RGBA. Height ~ 300*scale px.
-    Returns (image, (hand_x, hand_y)) in local coords."""
-    S = scale
-    hgt = int(300 * S)
-    wdt = int(170 * S)
-    img = Image.new("RGBA", (wdt, hgt), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    cx = wdt / 2.0
-    # --- cloak body: bezier-ish outline, hem swaying with cloak_sway
-    top_y = 62 * S
-    hem_y = 292 * S
-    sway = cloak_sway * 14 * S
-    left, right = [], []
-    for i in range(13):
-        t = i / 12.0
-        y = top_y + (hem_y - top_y) * t
-        half = (26 + 34 * t * t) * S + math.sin(t * 3.1) * 2 * S
-        hem_flare = sway * math.sin(t * 2.4)
-        left.append((cx - half + hem_flare * t, y))
-        right.append((cx + half + hem_flare * t, y))
-    body = left + list(reversed(right))
-    # rim light: same shape shifted, gold, drawn first
-    rim = [(x + 3.5 * S, y - 2 * S) for (x, y) in body]
-    d.polygon(rim, fill=(255, 205, 120, 255))
-    d.polygon(body, fill=(16, 12, 44, 255))
-    # cloak fold lines
-    for fx in (-0.45, 0.0, 0.45):
-        x0 = cx + fx * 40 * S
-        d.line([x0, top_y + 30 * S, x0 + fx * 12 * S + sway * 0.4, hem_y - 8 * S],
-               fill=(38, 30, 80, 255), width=max(1, int(2 * S)))
-    # --- hood: pointed cowl
-    hood = []
-    for i in range(25):
-        a = math.pi * i / 24.0
-        x = cx + math.cos(a) * 34 * S
-        y = 34 * S + math.sin(a) * 30 * S
-        hood.append((x, y))
-    hood.append((cx + 4 * S, -2 * S))  # pointed tip
-    d.polygon(hood, fill=(16, 12, 44, 255))
-    # face shadow + glowing eyes
-    d.ellipse([cx - 15 * S, 22 * S, cx + 15 * S, 52 * S], fill=(5, 3, 16, 255))
-    for ex in (-6, 6):
-        d.ellipse([cx + ex * S - 2.2 * S, 34 * S, cx + ex * S + 2.2 * S, 38.5 * S],
-                  fill=(255, 214, 138, 255))
-    # --- arm
-    hand = None
-    if arm == "up":
-        sx, sy = cx + 24 * S, top_y + 22 * S
-        ex, ey = cx + 62 * S, top_y - 46 * S
-        d.line([sx, sy, ex, ey], fill=(16, 12, 44, 255), width=int(13 * S))
-        d.ellipse([ex - 7 * S, ey - 7 * S, ex + 7 * S, ey + 7 * S], fill=(16, 12, 44, 255))
-        hand = (ex, ey)
-    elif arm == "reach":
-        sx, sy = cx + 24 * S, top_y + 22 * S
-        ex, ey = cx + 58 * S, top_y - 8 * S
-        d.line([sx, sy, ex, ey], fill=(16, 12, 44, 255), width=int(13 * S))
-        d.ellipse([ex - 7 * S, ey - 7 * S, ex + 7 * S, ey + 7 * S], fill=(16, 12, 44, 255))
-        hand = (ex, ey)
-    else:
-        sx, sy = cx + 26 * S, top_y + 26 * S
-        ex, ey = cx + 34 * S, top_y + 92 * S
-        d.line([sx, sy, ex, ey], fill=(16, 12, 44, 255), width=int(12 * S))
-        hand = (ex, ey)
-    if staff:
-        sx = cx + 40 * S
-        d.line([sx, top_y + 10 * S, sx, hem_y - 6 * S], fill=(90, 70, 40, 255),
-               width=max(2, int(4 * S)))
-        orb = radial_glow(int(44 * S), CYAN)
-        img.paste(orb, (int(sx - 22 * S), int(top_y - 16 * S)), orb)
-        d.ellipse([sx - 6 * S, top_y + 2 * S, sx + 6 * S, top_y + 14 * S],
-                  fill=(200, 245, 255, 255))
-    return img, hand
-
-# ---------------------------------------------------------------- titles
-def letterspaced_text(draw, xy, text, font, fill, spacing=6):
-    x, y = xy
-    for ch in text:
-        draw.text((x, y), ch, font=font, fill=fill)
-        x += draw.textlength(ch, font=font) + spacing
-    return x
-
-def title_block(img, text, sub, t, fade_in=(0.15, 0.5), y_frac=0.80):
-    """Gold serif title with glow, fading in over t in fade_in range."""
-    a = clamp((t - fade_in[0]) / (fade_in[1] - fade_in[0]))
-    if a <= 0:
-        return img
-    base = img.convert("RGBA")
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    try:
-        f_big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 54)
-        f_small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 17)
-    except Exception:
-        f_big = ImageFont.load_default()
-        f_small = ImageFont.load_default()
-    # measure
-    wsum = sum(d.textlength(c, font=f_big) + 8 for c in text)
-    x0 = (img.width - wsum) // 2
-    y0 = int(img.height * y_frac)
-    glow_l = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow_l)
-    letterspaced_text(gd, (x0, y0), text, f_big, (255, 200, 110, int(230 * a)), 8)
-    glow_l = glow_l.filter(ImageFilter.GaussianBlur(10))
-    base.alpha_composite(glow_l)
-    d2 = ImageDraw.Draw(base)
-    letterspaced_text(d2, (x0, y0), text, f_big, (255, 232, 180, int(255 * a)), 8)
-    # underline flourish
-    d2.line([x0 + 10, y0 + 66, x0 + wsum - 10, y0 + 66], fill=(255, 200, 110, int(200 * a)), width=2)
-    if sub:
-        sw = d2.textlength(sub, font=f_small)
-        d2.text(((img.width - sw) / 2, y0 + 78), sub, font=f_small,
-                fill=(210, 225, 255, int(235 * a)))
-    return base.convert("RGB")
-
-# ---------------------------------------------------------------- shared assets
-NEB_PALETTE = [(150, 80, 220), (255, 90, 180), (60, 140, 255), (255, 150, 90)]
-NEB1 = nebula_layer(11, 640, 1120, NEB_PALETTE)
-NEB2 = nebula_layer(23, 640, 1120, [(90, 60, 200), (40, 120, 255), (255, 80, 140)])
-STARS = make_stars(42, 220, W, H)
-SPHERE_BIG = chrome_sphere(300)
-SPHERE_MED = chrome_sphere(150)
-SPHERE_SML = chrome_sphere(80)
-SIGIL = make_sigil(420, seed=7)
-SIGIL_SML = make_sigil(200, seed=9)
-
-GRADS = [
-    [(0.0, (8, 6, 30)), (0.55, (38, 18, 78)), (0.8, (96, 34, 110)), (1.0, (20, 8, 44))],
-    [(0.0, (6, 8, 34)), (0.5, (26, 24, 88)), (0.8, (80, 40, 120)), (1.0, (16, 10, 40))],
-    [(0.0, (10, 6, 40)), (0.5, (44, 20, 96)), (0.8, (120, 50, 110)), (1.0, (22, 10, 48))],
-    [(0.0, (6, 10, 36)), (0.5, (24, 30, 96)), (0.8, (70, 60, 140)), (1.0, (14, 12, 44))],
-    [(0.0, (12, 8, 44)), (0.5, (50, 22, 90)), (0.8, (110, 44, 100)), (1.0, (24, 10, 46))],
-    [(0.0, (8, 6, 36)), (0.5, (40, 18, 92)), (0.8, (130, 60, 90)), (1.0, (20, 10, 42))],
-    [(0.0, (10, 10, 40)), (0.55, (52, 30, 88)), (0.8, (140, 80, 110)), (1.0, (26, 12, 44))],
-    [(0.0, (8, 6, 30)), (0.55, (38, 18, 78)), (0.8, (96, 34, 110)), (1.0, (20, 8, 44))],
-]
-BG = [vgrad(W, H, g) for g in GRADS]
-
-def sky(shot, t):
-    """Base sky: gradient + drifting nebula + stars."""
-    img = BG[shot].copy()
-    drift = math.sin(t * 0.35) * 18
-    neb = NEB1.crop((int(32 + drift * 0.4), int(48 + math.sin(t * 0.22) * 10),
-                     int(32 + drift * 0.4) + W, int(48 + math.sin(t * 0.22) * 10) + H))
-    img.paste(neb, (0, 0), neb)
-    neb2 = NEB2.crop((int(20 - drift * 0.3), int(30 - math.sin(t * 0.18) * 8),
-                      int(20 - drift * 0.3) + W, int(30 - math.sin(t * 0.18) * 8) + H))
-    img.paste(neb2, (0, 0), neb2)
-    img = draw_stars(img, STARS, t)
-    return img.convert("RGB")
-
-def ridge(img, y, color=(24, 18, 58)):
-    """Chrome ridge silhouette along the bottom."""
-    d = ImageDraw.Draw(img)
+def draw_ridge(d, y_base, amp, seed, color=RIDGE_COL):
+    rng = np.random.RandomState(seed)
     pts = [(0, H)]
-    for i in range(25):
-        x = i * W / 24.0
-        yy = y + math.sin(i * 0.9) * 14 + math.sin(i * 2.3) * 6
-        pts.append((x, yy))
+    x = 0
+    while x < W:
+        pts.append((x, y_base - int(rng.randint(0, amp))))
+        x += int(rng.randint(28, 70))
+    pts.append((W, y_base - int(rng.randint(0, amp))))
     pts.append((W, H))
     d.polygon(pts, fill=color)
-    # chrome edge highlight
-    for i in range(24):
-        x0 = i * W / 24.0
-        x1 = (i + 1) * W / 24.0
-        y0 = y + math.sin(i * 0.9) * 14 + math.sin(i * 2.3) * 6
-        y1 = y + math.sin((i + 1) * 0.9) * 14 + math.sin((i + 1) * 2.3) * 6
-        d.line([x0, y0, x1, y1], fill=(200, 220, 255), width=2)
-    return img
 
-def place_traveller(img, fig, x, y_bottom):
-    """Paste traveller figure so its feet sit at y_bottom."""
-    img.paste(fig, (int(x - fig.width / 2), int(y_bottom - fig.height)), fig)
-    return img
 
-# ---------------------------------------------------------------- shots
-def shot0(t):
-    """Hook: traveller on ridge, sigil ignites above raised hand."""
-    img = sky(0, t)
-    # huge moon-planet, fully in frame
-    moon = radial_glow(320, (255, 190, 220))
-    img.paste(moon, (300, 70), moon)
-    d = ImageDraw.Draw(img, "RGBA")
-    d.ellipse([330, 100, 560, 330], fill=(235, 200, 225, 255))
-    d.ellipse([348, 118, 542, 312], fill=(255, 225, 240, 255))
-    d.ellipse([385, 155, 430, 200], fill=(215, 180, 205, 255))
-    d.ellipse([480, 235, 525, 280], fill=(220, 185, 210, 255))
-    ridge(img, 880)
-    # traveller, arm raised, centre-left
-    sway = math.sin(t * 1.1)
-    fig, hand = traveller_figure(scale=1.05, arm="up", cloak_sway=sway)
-    fx, fy = 250, 872
-    place_traveller(img, fig, fx, fy)
-    hx, hy = fx - fig.width / 2 + hand[0], fy - fig.height + hand[1]
-    # sigil igniting just above the hand: grows + spins in
-    grow = ease_out(t / 0.45)
-    sig = SIGIL_SML.resize((int(200 * max(grow, 0.05)),) * 2)
-    sig = sig.rotate(t * 40, resample=Image.BICUBIC, expand=False)
-    img.paste(sig, (int(hx - sig.width / 2), int(hy - 130 - sig.height / 2)), sig)
-    glow = radial_glow(int(300 * grow + 40), GOLD)
-    img.paste(glow, (int(hx - glow.width / 2), int(hy - 130 - glow.height / 2)), glow)
-    img = add_glow(img, sig, blur=12)
-    img = title_block(img, "ASTRAL AGE", "A PILOT  ·  ONE MINUTE OF STAR MAGIC", t, (0.35, 0.7), 0.82)
-    return img
-
-def shot1(t):
-    """Chrome temple: floating geometry + glowing portal arch."""
-    img = sky(1, t)
+def draw_moon(img, cx, cy, r, color, craters=True):
+    paste_glow(img, cx, cy, color[:3], int(r * 3.4), power=2.4, alpha=0.55)
     d = ImageDraw.Draw(img)
-    # portal arch (glowing ring, top half)
-    cx, cy, R = W / 2, 640, 210
-    arch = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ad = ImageDraw.Draw(arch)
-    ad.ellipse([cx - R, cy - R, cx + R, cy + R], outline=GOLD + (255,), width=8)
-    ad.ellipse([cx - R * 0.82, cy - R * 0.82, cx + R * 0.82, cy + R * 0.82],
-               outline=CYAN + (200,), width=3)
-    img = add_glow(img, arch, blur=22)
-    base = img.convert("RGBA")
-    base.alpha_composite(arch)
-    img = base.convert("RGB")
-    # portal interior shimmer
-    inner = radial_glow(300, (140, 90, 255))
-    img.paste(inner, (int(cx - 150), int(cy - 150)), inner)
-    # floating chrome octahedrons (diamonds) bobbing
-    for k, (ox, oy, s, ph) in enumerate([(110, 260, 74, 0.0), (470, 210, 56, 1.4),
-                                          (90, 520, 46, 2.6), (490, 470, 64, 3.9),
-                                          (300, 150, 40, 5.1)]):
-        bob = math.sin(t * 1.3 + ph) * 12
-        pts = [(ox, oy + bob - s), (ox + s * 0.7, oy + bob),
-               (ox, oy + bob + s), (ox - s * 0.7, oy + bob)]
-        chrome_poly(img, pts)
-        d2 = ImageDraw.Draw(img)
-        d2.line([ox, oy + bob - s, ox, oy + bob + s], fill=(255, 255, 255, 120), width=1)
-    ridge(img, 900)
-    # traveller walking toward the arch along an eased path
-    px = bez2((90, 905), (280, 880), (288, 700), ease_in_out(t))[0]
-    py = bez2((90, 905), (280, 880), (288, 700), ease_in_out(t))[1]
-    fig, _ = traveller_figure(scale=0.95, arm="down", cloak_sway=math.sin(t * 2.2))
-    place_traveller(img, fig, px, py)
-    return img
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=color + (255,))
+    if craters:
+        shade = (color[0] - 38, color[1] - 38, color[2] - 28, 255)
+        for (ox, oy, cr) in [(-0.34, -0.22, 0.20), (0.30, 0.18, 0.15),
+                             (0.05, 0.42, 0.11), (-0.08, 0.05, 0.08)]:
+            d.ellipse([cx + ox * r - cr * r, cy + oy * r - cr * r,
+                       cx + ox * r + cr * r, cy + oy * r + cr * r], fill=shade)
 
-def shot2(t):
-    """Sigil constellation: giant rotating wheel in the sky."""
-    img = sky(2, t)
-    # constellation lines connecting bright stars
-    pts = [(90, 180), (210, 120), (330, 200), (470, 130), (520, 260), (400, 320), (240, 300), (120, 280)]
-    d = ImageDraw.Draw(img, "RGBA")
-    for a, b in zip(pts, pts[1:] + [pts[0]]):
-        d.line([a, b], fill=(150, 220, 255, 110), width=2)
-    for (x, y) in pts:
-        g = radial_glow(26, (200, 240, 255))
-        img.paste(g, (int(x - 13), int(y - 13)), g)
-        d.ellipse([x - 3, y - 3, x + 3, y + 3], fill=(255, 255, 255, 255))
-    # giant sigil wheel, slowly rotating, upper centre
-    sig = SIGIL.rotate(t * 14, resample=Image.BICUBIC, expand=False)
-    img.paste(sig, (int(W / 2 - 210), 330), sig)
-    img = add_glow(img, sig, blur=20)
-    ridge(img, 905)
-    fig, hand = traveller_figure(scale=0.95, arm="reach", cloak_sway=math.sin(t * 1.4))
-    fx, fy = 300, 898
-    place_traveller(img, fig, fx, fy)
-    hx, hy = fx - fig.width / 2 + hand[0], fy - fig.height + hand[1]
-    # beam from hand to the wheel
-    d2 = ImageDraw.Draw(img, "RGBA")
-    d2.line([hx, hy, W / 2, 540], fill=(255, 220, 150, int(90 + 60 * math.sin(t * 3))), width=3)
-    return img
 
-def shot3(t):
-    """Star bridge: traveller crosses a luminous arc over a nebula sea."""
-    img = sky(3, t)
-    d = ImageDraw.Draw(img, "RGBA")
-    # nebula sea at the bottom, top edge faded in with a vertical alpha ramp
-    sea = nebula_layer(55, W, 384, [(255, 90, 180), (60, 140, 255), (150, 80, 220)])
-    ramp = np.linspace(0, 1, 384, dtype=np.float32) ** 1.4
-    a = sea.split()[3]
-    a = Image.fromarray((np.array(a, dtype=np.float32) * ramp[:, None]).astype(np.uint8))
-    sea.putalpha(a)
-    img.paste(sea, (0, 640), sea)
-    # orbiting chrome spheres FIRST, so the glowing bridge reads over them
+def draw_spaced_text(img, cx, y, text, font, fill, spacing=6, alpha=1.0):
+    """Letterspaced centred text with a soft blurred glow copy underneath."""
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    widths = [d.textlength(ch, font=font) for ch in text]
+    total = sum(widths) + spacing * (len(text) - 1)
+    x = cx - total / 2.0
+    for ch, wch in zip(text, widths):
+        d.text((x, y), ch, font=font, fill=fill)
+        x += wch + spacing
+    glow = layer.filter(ImageFilter.GaussianBlur(7))
+    fade_alpha(glow, 0.55 * alpha)
+    img.alpha_composite(glow)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+# ---------------------------------------------------------------- sigils
+def draw_wheel(img, cx, cy, r, rot, alpha=1.0):
+    """Golden wheel sigil — bookend shots 1 and 8 ONLY."""
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=GOLD, width=4)
+    d.ellipse([cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55],
+              outline=GOLD, width=3)
+    for k in range(8):
+        a = rot + k * math.pi / 4
+        x1 = cx + math.cos(a) * r * 0.55
+        y1 = cy + math.sin(a) * r * 0.55
+        x2 = cx + math.cos(a) * r
+        y2 = cy + math.sin(a) * r
+        d.line([x1, y1, x2, y2], fill=GOLD, width=3)
+        d.ellipse([x2 - 5, y2 - 5, x2 + 5, y2 + 5], fill=CYAN)
+    d.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill=GOLD)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_triangle_seal(img, cx, cy, R, rot, alpha=1.0):
+    """Triangular constellation seal — shot 3, replaces the wheel."""
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    pts = []
     for k in range(3):
-        ang = t * 0.7 + k * 2.09 + 1.2
-        ox = W / 2 + math.cos(ang) * 170
-        oy = 820 + math.sin(ang) * 55
-        s = SPHERE_SML if k != 1 else SPHERE_MED
-        img.paste(s, (int(ox - s.width / 2), int(oy - s.height / 2)), s)
-    # the bridge: glowing bezier arc, higher and thicker so it reads
-    p0, p1, p2 = (30, 900), (288, 470), (546, 880)
-    bridge = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bridge)
-    prev = p0
-    for i in range(1, 41):
-        pt = bez2(p0, p1, p2, i / 40.0)
-        bd.line([prev, pt], fill=(255, 220, 150, 255), width=11)
-        prev = pt
-    img = add_glow(img, bridge, blur=16)
-    base = img.convert("RGBA")
-    base.alpha_composite(bridge)
-    img = base.convert("RGB")
-    # bridge planks of light
-    d2 = ImageDraw.Draw(img, "RGBA")
-    for i in range(9):
-        pt = bez2(p0, p1, p2, i / 8.0)
-        d2.line([pt[0] - 18, pt[1] + 10, pt[0] + 18, pt[1] + 10], fill=(255, 240, 200, 220), width=4)
-    # traveller crossing along the arc, tangent rotation
-    tt = ease_in_out(t)
-    pos = bez2(p0, p1, p2, tt)
-    tan = bez2_tangent(p0, p1, p2, tt)
-    ang = math.degrees(math.atan2(tan[1], tan[0]))
-    fig, _ = traveller_figure(scale=1.0, arm="down", cloak_sway=math.sin(t * 2.6))
-    fig = fig.rotate(-ang * 0.12, resample=Image.BICUBIC, expand=True)
-    place_traveller(img, fig, pos[0], pos[1] + 6)
-    return img
-
-def shot4(t):
-    """The Oracle: huge chrome sphere with rings, traveller kneeling."""
-    img = sky(4, t)
-    cx, cy = W / 2, 430
-    # halo + rings
-    halo = radial_glow(560, (190, 160, 255))
-    img.paste(halo, (int(cx - 280), int(cy - 280)), halo)
-    d = ImageDraw.Draw(img, "RGBA")
-    for ry, col, wd in [(330, (255, 210, 140, 220), 6), (380, (120, 230, 255, 160), 4)]:
-        d.ellipse([cx - ry, cy - 52, cx + ry, cy + 52], outline=col, width=wd)
-    img.paste(SPHERE_BIG, (int(cx - 150), int(cy - 150)), SPHERE_BIG)
-    # eye-sigil on the sphere
-    eye = make_sigil(120, seed=3, color=(255, 220, 150))
-    eye = eye.rotate(t * 20, resample=Image.BICUBIC)
-    img.paste(eye, (int(cx - 60), int(cy - 60)), eye)
-    # light rays from the sphere
-    for k in range(7):
-        a = -math.pi * 0.85 + k * math.pi * 0.28
-        x2 = cx + math.cos(a) * 420
-        y2 = cy + math.sin(a) * 420
-        d.line([cx, cy, x2, y2], fill=(255, 220, 160, 42), width=5)
-    ridge(img, 900)
-    # kneeling traveller: shorter figure, bowed (scale y compressed)
-    fig, _ = traveller_figure(scale=0.8, arm="down", cloak_sway=0.0)
-    fig = fig.resize((fig.width, int(fig.height * 0.78)))
-    place_traveller(img, fig, 288, 895)
-    return img
-
-def shot5(t):
-    """Transformation: swirling energy, orbiting sigils, light burst."""
-    img = sky(5, t)
-    cx, cy = W / 2, 520
-    # swirling rings
-    d = ImageDraw.Draw(img, "RGBA")
+        a = rot - math.pi / 2 + k * 2 * math.pi / 3
+        pts.append((cx + math.cos(a) * R, cy + math.sin(a) * R))
+    d.polygon(pts, outline=GOLD, width=4)
+    inner = [(cx + (px - cx) * 0.55, cy + (py - cy) * 0.55) for px, py in pts]
+    d.polygon(inner, outline=GOLD_SOFT, width=2)
+    # vertex glyphs: circle (top), diamond (left), four-point star (right)
+    vx, vy = pts[0]
+    d.ellipse([vx - 11, vy - 11, vx + 11, vy + 11], outline=GOLD, width=3)
+    d.ellipse([vx - 4, vy - 4, vx + 4, vy + 4], fill=CYAN)
+    vx, vy = pts[1]
+    s = 12
+    d.polygon([(vx, vy - s), (vx + s, vy), (vx, vy + s), (vx - s, vy)],
+              outline=GOLD, width=3)
+    d.ellipse([vx - 4, vy - 4, vx + 4, vy + 4], fill=CYAN)
+    vx, vy = pts[2]
+    s = 13
+    d.polygon([(vx, vy - s), (vx + s * 0.32, vy - s * 0.32), (vx + s, vy),
+               (vx + s * 0.32, vy + s * 0.32), (vx, vy + s),
+               (vx - s * 0.32, vy + s * 0.32), (vx - s, vy),
+               (vx - s * 0.32, vy - s * 0.32)], outline=GOLD, width=3)
+    d.ellipse([vx - 4, vy - 4, vx + 4, vy + 4], fill=CYAN)
+    # small gold beads along each edge
     for k in range(3):
-        rr = 130 + k * 70 + math.sin(t * 2 + k) * 14
-        a0 = t * (1.2 + k * 0.5)
-        d.arc([cx - rr, cy - rr, cx + rr, cy + rr],
-              start=math.degrees(a0), end=math.degrees(a0) + 200,
-              fill=(255, 200, 120, 200), width=5)
-        d.arc([cx - rr, cy - rr, cx + rr, cy + rr],
-              start=math.degrees(a0) + 220, end=math.degrees(a0) + 320,
-              fill=(120, 230, 255, 170), width=4)
-    # orbiting small sigils
+        ax, ay = pts[k]
+        bx, by = pts[(k + 1) % 3]
+        for f in (0.33, 0.66):
+            mx, my = lerp(ax, bx, f), lerp(ay, by, f)
+            d.ellipse([mx - 3, my - 3, mx + 3, my + 3], fill=GOLD_SOFT)
+    d.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill=GOLD)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_eye_sigil(img, cx, cy, w, hh, alpha=1.0):
+    """Oracle eye-sigil — almond eye, crescent pupil, radiating lashes.
+    Deliberately NOT a wheel: no circular rim."""
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    # almond outline: upper lid arc through the top, lower lid through bottom
+    d.arc([cx - w, cy - hh, cx + w, cy + hh], 200, 340, fill=GOLD, width=5)
+    d.arc([cx - w, cy - hh, cx + w, cy + hh], 20, 160, fill=GOLD, width=5)
+    # iris ring + crescent pupil (vertical crescent, opening left)
+    d.ellipse([cx - 22, cy - hh * 0.85, cx + 22, cy + hh * 0.85],
+              outline=GOLD, width=3)
+    d.arc([cx - 15, cy - hh * 0.62, cx + 15, cy + hh * 0.62],
+          295, 65, fill=GOLD, width=8)
+    d.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], fill=CYAN)
+    # radiating lashes around the eye
+    for deg in (215, 240, 265, 290, 315, 25, 50, 75, 100, 125, 150):
+        a = math.radians(deg)
+        ex = cx + math.cos(a) * w
+        ey = cy + math.sin(a) * hh
+        ox = cx + math.cos(a) * (w + 16)
+        oy = cy + math.sin(a) * (hh + 16)
+        d.line([ex, ey, ox, oy], fill=GOLD, width=3)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_spiral(img, cx, cy, r, rot, alpha=1.0):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    pts = []
+    for i in range(90):
+        th = rot + i * 0.085
+        rr = r * (0.10 + 0.90 * i / 90.0)
+        pts.append((cx + math.cos(th) * rr, cy + math.sin(th) * rr))
+    d.line(pts, fill=GOLD, width=3)
+    d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=CYAN)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_hexagram(img, cx, cy, r, rot, alpha=1.0):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    for off in (0.0, math.pi):
+        pts = []
+        for k in range(3):
+            a = rot + off - math.pi / 2 + k * 2 * math.pi / 3
+            pts.append((cx + math.cos(a) * r, cy + math.sin(a) * r))
+        d.polygon(pts, outline=GOLD, width=3)
+    d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=CYAN)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_crescent_sigil(img, cx, cy, r, rot, alpha=1.0):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    d.arc([cx - r, cy - r, cx + r, cy + r], rot + 40, rot + 320,
+          fill=GOLD, width=11)
+    # small star at the crescent's open side
+    sx = cx + math.cos(math.radians(rot)) * r * 0.55
+    sy = cy + math.sin(math.radians(rot)) * r * 0.55
+    s = 9
+    d.polygon([(sx, sy - s), (sx + s * 0.3, sy - s * 0.3), (sx + s, sy),
+               (sx + s * 0.3, sy + s * 0.3), (sx, sy + s),
+               (sx - s * 0.3, sy + s * 0.3), (sx - s, sy),
+               (sx - s * 0.3, sy - s * 0.3)], fill=CYAN)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+def draw_diamond_sigil(img, cx, cy, r, rot, alpha=1.0):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    a0 = math.radians(rot)
+    pts = []
     for k in range(4):
-        ang = t * 1.1 + k * math.pi / 2
-        ox = cx + math.cos(ang) * 190
-        oy = cy + math.sin(ang) * 150
-        s = SIGIL_SML.rotate(t * 60 + k * 40, resample=Image.BICUBIC)
-        img.paste(s, (int(ox - 100), int(oy - 100)), s)
-    # central burst, peaking at t=0.5
-    burst = math.exp(-((t - 0.5) ** 2) / 0.03)
-    glow = radial_glow(int(420 + burst * 260), (255, 220, 160))
-    img.paste(glow, (int(cx - glow.width / 2), int(cy - glow.height / 2)), glow)
-    ridge(img, 905)
-    fig, _ = traveller_figure(scale=1.0, arm="up", cloak_sway=math.sin(t * 3.0) * 1.6)
-    place_traveller(img, fig, cx, 898)
+        a = a0 + k * math.pi / 2
+        pts.append((cx + math.cos(a) * r, cy + math.sin(a) * r))
+    d.polygon(pts, outline=GOLD, width=3)
+    pts2 = [(cx + (px - cx) * 0.5, cy + (py - cy) * 0.5) for px, py in pts]
+    d.polygon(pts2, outline=GOLD_SOFT, width=2)
+    d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=CYAN)
+    if alpha < 1.0:
+        fade_alpha(layer, alpha)
+    img.alpha_composite(layer)
+
+
+# ---------------------------------------------------------------- props
+def draw_octa(d, cx, cy, s):
+    d.polygon([(cx, cy - s), (cx + s * 0.62, cy), (cx, cy + s)],
+              fill=CHROME_LT)
+    d.polygon([(cx, cy - s), (cx, cy + s), (cx - s * 0.62, cy)],
+              fill=CHROME_DK)
+    d.line([(cx, cy - s), (cx + s * 0.62, cy), (cx, cy + s),
+            (cx - s * 0.62, cy), (cx, cy - s)],
+           fill=(255, 255, 255, 180), width=2)
+
+
+def draw_spire(d, x, base_y, hgt, wdt):
+    d.polygon([(x, base_y - hgt), (x + wdt, base_y), (x, base_y)],
+              fill=(200, 208, 224, 255))
+    d.polygon([(x, base_y - hgt), (x, base_y), (x - wdt, base_y)],
+              fill=(120, 128, 150, 255))
+    d.ellipse([x - 3, base_y - hgt - 3, x + 3, base_y - hgt + 3], fill=GOLD)
+
+
+def draw_crystal(d, x, base_y, hgt, wdt, tint=(190, 235, 235, 255)):
+    d.polygon([(x, base_y - hgt), (x + wdt, base_y), (x, base_y)],
+              fill=tint)
+    d.polygon([(x, base_y - hgt), (x, base_y), (x - wdt, base_y)],
+              fill=(120, 150, 170, 255))
+    d.line([(x, base_y - hgt), (x, base_y)], fill=GOLD, width=2)
+
+# ---------------------------------------------------------------- traveller
+def draw_traveller(img, x, base_y, h, pose="stand", arm="down",
+                   staff=False, flare=0.0):
+    """Hooded traveller silhouette. Identifying mark (fix 4): a small gold
+    crescent clasp at the cloak's neck in EVERY shot; a glowing gold staff
+    tip where he carries a staff. Silhouette otherwise unchanged."""
+    d = ImageDraw.Draw(img)
+    sh = 0.13 * h
+    bw = 0.20 * h + flare
+    if pose == "kneel":
+        # crouched: shorter, wider cloak, hood bowed forward
+        top_y = base_y - 0.62 * h
+        sh = 0.17 * h
+        bw = 0.30 * h
+    else:
+        top_y = base_y - 0.84 * h
+    d.polygon([(x - sh, top_y), (x + sh, top_y),
+               (x + bw, base_y), (x - bw, base_y)], fill=CLOAK)
+    # hood: pointed cap + round hood + dark face + gold eyes
+    if pose == "kneel":
+        hx, hy = x + 0.04 * h, base_y - 0.66 * h
+    else:
+        hx, hy = x, base_y - 0.90 * h
+    hr = 0.095 * h
+    d.polygon([(hx - hr, hy), (hx + hr, hy), (hx, hy - hr * 1.5)], fill=CLOAK)
+    d.ellipse([hx - hr, hy - hr, hx + hr, hy + hr], fill=CLOAK)
+    d.ellipse([hx - hr * 0.62, hy - hr * 0.45, hx + hr * 0.62, hy + hr * 0.55],
+              fill=FACE)
+    d.ellipse([hx - hr * 0.34 - 2, hy - hr * 0.10 - 2,
+               hx - hr * 0.34 + 2, hy - hr * 0.10 + 2], fill=GOLD)
+    d.ellipse([hx + hr * 0.34 - 2, hy - hr * 0.10 - 2,
+               hx + hr * 0.34 + 2, hy - hr * 0.10 + 2], fill=GOLD)
+    # gold crescent clasp at the cloak's neck — the traveller's mark
+    cx, cy = x, top_y + 0.02 * h
+    cr = max(3, int(0.028 * h))
+    d.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=GOLD)
+    d.ellipse([cx - cr + cr * 0.7, cy - cr, cx + cr + cr * 0.7, cy + cr],
+              fill=CLOAK)
+    # arms
+    aw = max(3, int(0.035 * h))
+    sx, sy = x + 0.08 * h, top_y + 0.06 * h
+    if arm == "raised":
+        d.line([sx, sy, x + 0.24 * h, top_y - 0.16 * h], fill=CLOAK, width=aw)
+    elif arm == "reach":
+        d.line([sx, sy, x + 0.16 * h, top_y - 0.32 * h], fill=CLOAK, width=aw)
+    elif arm == "staff":
+        d.line([sx, sy, x + 0.20 * h, top_y + 0.22 * h], fill=CLOAK, width=aw)
+    elif arm == "kneel":
+        d.line([sx, sy, x + 0.22 * h, top_y + 0.30 * h], fill=CLOAK, width=aw)
+    # staff with glowing gold tip
+    if staff:
+        stx = x + 0.24 * h
+        d.line([stx, base_y, stx, base_y - 1.02 * h],
+               fill=(96, 74, 60, 255), width=4)
+        tip_y = base_y - 1.02 * h
+        paste_glow(img, stx, tip_y, (233, 190, 90), 64, power=2.0, alpha=0.9)
+        d.ellipse([stx - 6, tip_y - 6, stx + 6, tip_y + 6], fill=GOLD)
+    return (x, top_y)
+
+
+# ---------------------------------------------------------------- scene bases
+def build_bases():
+    bases = []
+    # --- shot 1 / 8: chrome ridge under the huge pink moon
+    b1 = make_sky((24, 10, 48), (88, 32, 96), seed=SEED + 1, nstars=110,
+                  blobs=[(120, 300, 260, (150, 60, 140), 0.26),
+                         (430, 620, 300, (90, 50, 130), 0.22),
+                         (270, 120, 200, (60, 40, 110), 0.18)])
+    draw_moon(b1, 420, 118, 72, PINK[:3])
+    d = ImageDraw.Draw(b1)
+    draw_ridge(d, 905, 26, seed=SEED + 11)
+    bases.append(b1)
+    # --- shot 2: chrome temple
+    b2 = make_sky((20, 12, 52), (80, 36, 100), seed=SEED + 2, nstars=100,
+                  blobs=[(270, 420, 320, (120, 70, 150), 0.30),
+                         (90, 150, 220, (60, 40, 110), 0.18)])
+    d = ImageDraw.Draw(b2)
+    draw_ridge(d, 920, 22, seed=SEED + 12)
+    bases.append(b2)
+    # --- shot 3: sigil constellation (constellation lines are static)
+    b3 = make_sky((22, 10, 50), (84, 34, 98), seed=SEED + 3, nstars=110,
+                  blobs=[(270, 200, 280, (130, 60, 140), 0.24),
+                         (420, 700, 260, (80, 50, 120), 0.20)])
+    d = ImageDraw.Draw(b3)
+    rng = np.random.RandomState(SEED + 13)
+    pts = []
+    for _ in range(7):
+        pts.append((int(rng.randint(60, 480)), int(rng.randint(40, 210))))
+    d.line(pts, fill=(233, 190, 90, 150), width=2)
+    for (px, py) in pts:
+        d.ellipse([px - 3, py - 3, px + 3, py + 3], fill=GOLD)
+    draw_ridge(d, 905, 24, seed=SEED + 13)
+    bases.append(b3)
+    # --- shot 4: star bridge over a nebula sea
+    b4 = make_sky((20, 10, 48), (76, 30, 92), seed=SEED + 4, nstars=100,
+                  blobs=[(120, 700, 300, (140, 60, 130), 0.30),
+                         (430, 750, 280, (90, 60, 140), 0.26),
+                         (270, 300, 240, (70, 45, 115), 0.18)])
+    d = ImageDraw.Draw(b4)
+    for (my, alpha) in ((780, 60), (830, 80), (880, 70)):
+        d.ellipse([-80, my - 26, W + 80, my + 26],
+                  fill=(150, 80, 150, alpha))
+    bases.append(b4)
+    # --- shot 5: the Oracle (denser starfield; foreground ridge + crystals)
+    b5 = make_sky((18, 10, 46), (72, 30, 92), seed=SEED + 5, nstars=165,
+                  blobs=[(270, 380, 340, (130, 70, 150), 0.30),
+                         (80, 180, 220, (60, 40, 110), 0.18),
+                         (460, 820, 260, (90, 50, 120), 0.20)])
+    d = ImageDraw.Draw(b5)
+    draw_ridge(d, 930, 30, seed=SEED + 15)
+    for (cx, ch, cw) in [(70, 90, 16), (150, 64, 12), (420, 84, 14),
+                         (490, 58, 11), (330, 48, 9), (230, 56, 10)]:
+        draw_crystal(d, cx, 952, ch, cw)
+    bases.append(b5)
+    # --- shot 6: transformation
+    b6 = make_sky((22, 10, 50), (86, 34, 98), seed=SEED + 6, nstars=110,
+                  blobs=[(270, 420, 320, (140, 70, 140), 0.28),
+                         (100, 800, 260, (80, 50, 120), 0.20)])
+    d = ImageDraw.Draw(b6)
+    draw_ridge(d, 925, 24, seed=SEED + 16)
+    bases.append(b6)
+    # --- shot 7: return (twin moons, five spires, foreground rocks)
+    b7 = make_sky((26, 12, 52), (96, 44, 96), seed=SEED + 7, nstars=135,
+                  blobs=[(270, 600, 320, (200, 120, 120), 0.26),
+                         (90, 250, 220, (80, 50, 120), 0.18),
+                         (450, 200, 200, (70, 60, 130), 0.16)])
+    draw_moon(b7, 150, 130, 52, CREAM[:3])
+    draw_moon(b7, 395, 95, 40, (170, 220, 235))
+    d = ImageDraw.Draw(b7)
+    draw_ridge(d, 912, 20, seed=SEED + 18)
+    for (sx, sh, sw) in [(70, 240, 16), (150, 300, 20), (300, 200, 14),
+                         (420, 330, 22), (495, 260, 17)]:
+        draw_spire(d, sx, 905, sh, sw)
+    # foreground rock silhouettes along the bottom edge
+    rng = np.random.RandomState(SEED + 17)
+    pts = [(0, H)]
+    x = 0
+    while x < W:
+        pts.append((x, 952 - int(rng.randint(0, 34))))
+        x += int(rng.randint(30, 64))
+    pts.append((W, 952 - int(rng.randint(0, 34))))
+    pts.append((W, H))
+    d.polygon(pts, fill=(8, 6, 18, 255))
+    bases.append(b7)
+    # --- shot 8: closing echo of shot 1
+    bases.append(b1)
+    return bases
+
+# ---------------------------------------------------------------- scenes
+def s1(img, lt):
+    """Hook — traveller on the ridge, golden wheel ignites above his hand."""
+    u = lt / SCENE
+    # wheel: ignites over the first 1.5 s, slow rotation, breathing glow
+    appear = ss((lt - 0.3) / 1.2)
+    pulse = 0.75 + 0.25 * math.sin(lt * 2.0)
+    paste_glow(img, 235, 300, (233, 190, 90), 300, power=2.4,
+               alpha=0.38 * appear * pulse)
+    draw_wheel(img, 235, 300, 95, rot=lt * 0.15, alpha=appear)
+    draw_traveller(img, 200, 870, 330, pose="stand", arm="raised")
+    ta = ss((lt - 2.0) / 1.5)
+    if ta > 0:
+        draw_spaced_text(img, W // 2, 792, "ASTRAL AGE", TITLE_FONT, GOLD,
+                         spacing=8, alpha=ta)
+        draw_spaced_text(img, W // 2, 848, "A PILOT — ONE MINUTE OF STAR MAGIC",
+                         SMALL_FONT, (240, 220, 190, 255), spacing=3, alpha=ta)
+
+
+def s2(img, lt):
+    """Chrome temple — octahedrons bob around a glowing portal arch;
+    the traveller walks an eased bezier path toward it, staff in hand."""
+    u = lt / SCENE
+    cx, cy = 270, 430
+    shimmer = 0.65 + 0.35 * math.sin(lt * 2.4)
+    paste_glow(img, cx, cy, (233, 190, 90), 420, power=2.4, alpha=0.35 * shimmer)
+    paste_glow(img, cx, cy, (126, 224, 220), 300, power=2.4, alpha=0.25 * shimmer)
+    d = ImageDraw.Draw(img)
+    d.ellipse([cx - 150, cy - 170, cx + 150, cy + 170], outline=GOLD, width=5)
+    d.ellipse([cx - 118, cy - 138, cx + 118, cy + 138], outline=CYAN, width=3)
+    d.ellipse([cx - 118, cy - 138, cx + 118, cy + 138],
+              outline=(233, 190, 90, 90), width=10)
+    # bobbing octahedrons
+    rng = np.random.RandomState(SEED + 22)
+    for _ in range(5):
+        ox = int(rng.randint(60, 480))
+        oy = int(rng.randint(90, 420))
+        ph = rng.uniform(0, 6.28)
+        bob = math.sin(lt * 0.9 + ph) * 12
+        draw_octa(d, ox, oy + bob, int(rng.choice([26, 32, 38])))
+    # traveller walks a bezier toward the portal, growing as he nears
+    e = ss(u)
+    p0 = (110.0, 870.0)
+    p1 = (190.0, 810.0)
+    p2 = (272.0, 840.0)
+    tx = (1 - e) ** 2 * p0[0] + 2 * (1 - e) * e * p1[0] + e * e * p2[0]
+    ty = (1 - e) ** 2 * p0[1] + 2 * (1 - e) * e * p1[1] + e * e * p2[1]
+    th = lerp(300, 340, e)
+    draw_traveller(img, tx, ty, th, pose="stand", arm="staff", staff=True)
+
+
+def s3(img, lt):
+    """Sigil constellation — triangular seal fills the sky; beam from
+    the traveller's hand to the seal."""
+    u = lt / SCENE
+    cx, cy = 270, 330
+    appear = ss((lt - 0.4) / 1.2)
+    paste_glow(img, cx, cy, (233, 190, 90), 380, power=2.4, alpha=0.35 * appear)
+    draw_triangle_seal(img, cx, cy, 168, rot=lt * 0.08, alpha=appear)
+    # beam from the raised hand to the seal, swelling mid-shot
+    beam = ss((lt - 2.0) / 1.0) * (1.0 - ss((lt - 6.2) / 1.0))
+    if beam > 0:
+        hx, hy = 270 + 0.16 * 330, 870 - 0.84 * 330 - 0.32 * 330
+        d = ImageDraw.Draw(img)
+        for wdt, al in ((9, 0.25), (4, 0.8), (2, 1.0)):
+            d.line([hx, hy, cx, cy], fill=(255, 220, 140, int(255 * al * beam)),
+                   width=wdt)
+        paste_glow(img, cx, cy, (255, 220, 140), 150, power=2.0, alpha=0.7 * beam)
+    draw_traveller(img, 270, 870, 330, pose="stand", arm="reach")
+
+
+def s4(img, lt):
+    """Star bridge — traveller crosses a luminous golden arc over the
+    nebula sea, chrome spheres orbiting below."""
+    u = lt / SCENE
+    e = ss(u)
+    d = ImageDraw.Draw(img)
+    # golden arc: upper half of an ellipse centred below the frame
+    bbox = (-60, 660, 600, 1440)
+    paste_glow(img, 270, 700, (233, 190, 90), 420, power=2.4, alpha=0.25)
+    d.arc(bbox, 180, 360, fill=GOLD, width=7)
+    d.arc(bbox, 180, 360, fill=(255, 230, 160, 200), width=2)
+    # chrome spheres orbiting below the arc
+    for k, (rr, spd, ph) in enumerate(((36, 0.30, 0.0), (27, 0.42, 2.1),
+                                       (22, 0.55, 4.2))):
+        a = math.radians(200 + (lt * spd * 57.3 + ph * 57.3) % 140)
+        sx = 270 + math.cos(a) * 300
+        sy = 1050 + math.sin(a) * 390
+        paste_sphere(img, sx, sy, rr)
+    # traveller walks the arc, staff in hand
+    a = math.radians(lerp(205, 335, e))
+    tx = 270 + math.cos(a) * 330
+    ty = 1050 + math.sin(a) * 390
+    draw_traveller(img, tx, ty, 320, pose="stand", arm="staff", staff=True)
+
+
+def s5(img, lt):
+    """The Oracle — ringed chrome sphere with an eye-sigil, layered glow,
+    fanning rays, orbiting shards, crystal ridge, large kneeling traveller."""
+    u = lt / SCENE
+    cx, cy, r = 270, 380, 190
+    # layered nested halos behind the sphere (fix 5: luminosity, not geometry)
+    for size, al in ((560, 0.10), (440, 0.18), (340, 0.30), (260, 0.45)):
+        paste_glow(img, cx, cy, (233, 190, 90), size, power=2.4, alpha=al)
+    paste_glow(img, cx, cy, (126, 224, 220), 300, power=2.4, alpha=0.18)
+    # light rays fanning from behind the sphere
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dl = ImageDraw.Draw(layer)
+    for k in range(7):
+        a = math.radians(-160 + k * 26.7)
+        tipx = cx + math.cos(a) * 520
+        tipy = cy + math.sin(a) * 520
+        px = cx + math.cos(a + 0.045) * (r - 10)
+        py = cy + math.sin(a + 0.045) * (r - 10)
+        qx = cx + math.cos(a - 0.045) * (r - 10)
+        qy = cy + math.sin(a - 0.045) * (r - 10)
+        dl.polygon([(px, py), (qx, qy), (tipx, tipy)], fill=(255, 220, 140, 42))
+    img.alpha_composite(layer)
+    # the sphere + tilted ring
+    paste_sphere(img, cx, cy, r)
+    ring = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(ring)
+    dr.ellipse([cx - 300, cy - 52, cx + 300, cy + 52], outline=GOLD, width=5)
+    dr.ellipse([cx - 300, cy - 52, cx + 300, cy + 52],
+               outline=(126, 224, 220, 160), width=2)
+    ring = ring.rotate(-12, resample=Image.BICUBIC, center=(cx, cy))
+    img.alpha_composite(ring)
+    # eye-sigil on the sphere + bloom halo around it (fix 5)
+    paste_glow(img, cx, cy, (255, 220, 140), 190, power=2.0, alpha=0.45)
+    draw_eye_sigil(img, cx, cy, 108, 46)
+    # small orbiting chrome shards on a tilted ellipse
+    for k in range(6):
+        a = lt * 0.28 + k * math.pi / 3
+        sx = cx + math.cos(a) * 275
+        sy = cy + math.sin(a) * 88 - 30
+        s = 13 + 6 * math.sin(a)
+        d = ImageDraw.Draw(img)
+        draw_octa(d, sx, sy, int(s))
+    # kneeling traveller, ~1.5x the v1 figure, below the sphere
+    draw_traveller(img, 270, 890, 300, pose="kneel", arm="kneel")
+
+
+def s6(img, lt):
+    """Transformation — swirling energy rings, four DIFFERENT sigils
+    orbiting a light burst that peaks mid-shot."""
+    u = lt / SCENE
+    cx, cy = 270, 420
+    burst = math.sin(math.pi * u)          # 0 -> 1 -> 0 across the shot
+    # layered nested halos behind the burst (fix 5)
+    for size, base in ((520, 0.14), (400, 0.26), (300, 0.38), (210, 0.55)):
+        paste_glow(img, cx, cy, (233, 190, 90), size, power=2.4,
+                   alpha=base * (0.35 + 0.65 * burst))
+    paste_glow(img, cx, cy, (126, 224, 220), 260, power=2.4,
+               alpha=0.22 * burst)
+    # swirling energy rings
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dl = ImageDraw.Draw(layer)
+    for rad, spd, col, wdt in ((200, 0.55, GOLD, 4), (262, -0.38, CYAN, 3),
+                               (322, 0.22, GOLD_SOFT, 3)):
+        dl.arc([cx - rad, cy - rad, cx + rad, cy + rad],
+               math.degrees(lt * spd) % 360,
+               math.degrees(lt * spd) % 360 + 250, fill=col, width=wdt)
+    img.alpha_composite(layer)
+    # four DIFFERENT orbiting sigils (fix 1): spiral, hexagram, crescent, diamond
+    sigils = (draw_spiral, draw_hexagram, draw_crescent_sigil, draw_diamond_sigil)
+    for k, fn in enumerate(sigils):
+        a = lt * 0.35 + k * math.pi / 2
+        sx = cx + math.cos(a) * 250
+        sy = cy + math.sin(a) * 250
+        if fn is draw_hexagram:
+            # bloom halo around the brightest sigil (fix 5)
+            paste_glow(img, sx, sy, (255, 220, 140), 170, power=2.0,
+                       alpha=0.35 + 0.25 * burst)
+        fn(img, sx, sy, 52, rot=lt * 0.5 + k)
+    # central light burst core — soft radial falloff, not a hard disc
+    core = int(26 + 70 * burst)
+    paste_glow(img, cx, cy, (255, 240, 200), core * 2 + 140, power=1.6,
+               alpha=0.95)
+    d = ImageDraw.Draw(img)
+    inner = max(8, int(core * 0.42))
+    d.ellipse([cx - inner, cy - inner, cx + inner, cy + inner],
+              fill=(255, 246, 220, 255))
+    # traveller, arm raised, cloak flaring with the surge
+    flare = 14 * math.sin(lt * 2.0) * burst + 6 * burst
+    draw_traveller(img, 270, 870, 330, pose="stand", arm="raised", flare=flare)
+
+
+def s7(img, lt):
+    """Return — traveller with glowing staff walks under twin moons past
+    chrome spires, through drifting mist."""
+    u = lt / SCENE
+    # low drifting mist bands across the lower third (fix 3)
+    for k, (my, wdt, spd) in enumerate(((640, 420, 0.20), (720, 480, 0.13),
+                                        (800, 440, 0.27))):
+        drift = math.sin(lt * spd + k * 2.1) * 26
+        mist = get_glow((190, 170, 220), 90, power=1.4)
+        band = Image.new("RGBA", (W, 90), (0, 0, 0, 0))
+        band.alpha_composite(mist.resize((wdt, 90)), (int(W // 2 - wdt // 2 + drift), 0))
+        fade_alpha(band, 0.22)
+        img.alpha_composite(band, (0, my))
+    # walking traveller, larger, staff clearly visible (fix 3 + 4)
+    bob = abs(math.sin(lt * 2.2)) * 6
+    draw_traveller(img, 270, 880 - bob, 380, pose="stand", arm="staff",
+                   staff=True)
+
+
+def s8(img, lt):
+    """Closing echo of shot 1 — ridge, pink moon, wheel, end card."""
+    u = lt / SCENE
+    appear = ss((lt - 0.2) / 1.2)
+    pulse = 0.75 + 0.25 * math.sin(lt * 2.0)
+    paste_glow(img, 235, 300, (233, 190, 90), 300, power=2.4,
+               alpha=0.38 * appear * pulse)
+    draw_wheel(img, 235, 300, 95, rot=lt * 0.12, alpha=appear)
+    draw_traveller(img, 200, 870, 330, pose="stand", arm="raised")
+    ta = ss((lt - 1.5) / 1.5)
+    if ta > 0:
+        draw_spaced_text(img, W // 2, 792, "ASTRAL AGE", TITLE_FONT, GOLD,
+                         spacing=8, alpha=ta)
+        draw_spaced_text(img, W // 2, 848,
+                         "COMING SOON · AN ORIGINAL NEW AGE FANTASY",
+                         TINY_FONT, (240, 220, 190, 255), spacing=1, alpha=ta)
+
+
+SCENES = (s1, s2, s3, s4, s5, s6, s7, s8)
+BASES = None
+
+# ---------------------------------------------------------------- render
+def render_scene(si, lt):
+    img = BASES[si].copy()
+    SCENES[si](img, lt)
     return img
 
-def shot6(t):
-    """Return: traveller with staff under twin moons, pastel dawn."""
-    img = sky(6, t)
-    d = ImageDraw.Draw(img, "RGBA")
-    for (mx, my, r, col) in [(150, 170, 62, (255, 235, 210)), (430, 120, 44, (200, 230, 255))]:
-        g = radial_glow(int(r * 3.2), col)
-        img.paste(g, (int(mx - g.width / 2), int(my - g.height / 2)), g)
-        d.ellipse([mx - r, my - r, mx + r, my + r], fill=col + (255,))
-        d.ellipse([mx - r * 0.55, my - r * 0.4, mx - r * 0.1, my + r * 0.1], fill=(225, 205, 190, 255))
-    # distant chrome spires
-    for (sx, sy, sh) in [(70, 700, 210), (500, 720, 180), (430, 760, 130), (150, 770, 120)]:
-        chrome_poly(img, [(sx - 26, 900), (sx, sy), (sx + 26, 900)])
-    ridge(img, 900)
-    # traveller walking left->right along an eased path, staff in hand
-    px = 120 + ease_in_out(t) * 330
-    py = 895 - math.sin(t * math.pi) * 8
-    fig, _ = traveller_figure(scale=0.92, arm="down", staff=True,
-                              cloak_sway=math.sin(t * 2.4))
-    place_traveller(img, fig, px, py)
-    return img
 
-def shot7(t):
-    """Closing echo of the opening: traveller turns, sigil reignites."""
-    img = sky(7, t)
-    moon = radial_glow(320, (255, 190, 220))
-    img.paste(moon, (300, 70), moon)
-    d = ImageDraw.Draw(img, "RGBA")
-    d.ellipse([330, 100, 560, 330], fill=(235, 200, 225, 255))
-    d.ellipse([348, 118, 542, 312], fill=(255, 225, 240, 255))
-    d.ellipse([385, 155, 430, 200], fill=(215, 180, 205, 255))
-    d.ellipse([480, 235, 525, 280], fill=(220, 185, 210, 255))
-    ridge(img, 880)
-    sway = math.sin(t * 1.1)
-    fig, hand = traveller_figure(scale=1.05, arm="up", cloak_sway=sway)
-    fx, fy = 250, 872
-    place_traveller(img, fig, fx, fy)
-    hx, hy = fx - fig.width / 2 + hand[0], fy - fig.height + hand[1]
-    grow = ease_out(t / 0.4)
-    sig = SIGIL_SML.resize((int(200 * max(grow, 0.05)),) * 2)
-    sig = sig.rotate(-t * 40, resample=Image.BICUBIC, expand=False)
-    img.paste(sig, (int(hx - sig.width / 2), int(hy - 130 - sig.height / 2)), sig)
-    glow = radial_glow(int(300 * grow + 40), GOLD)
-    img.paste(glow, (int(hx - glow.width / 2), int(hy - 130 - glow.height / 2)), glow)
-    img = add_glow(img, sig, blur=12)
-    # end card
-    img = title_block(img, "ASTRAL AGE", "COMING SOON  ·  AN ORIGINAL NEW AGE FANTASY", t, (0.45, 0.8), 0.80)
-    return img
+def render_frame(f):
+    t = f / FPS
+    si = min(int(t // SCENE), len(SCENES) - 1)
+    lt = t - si * SCENE
+    if si < len(SCENES) - 1 and lt > SCENE - FADE:
+        a = ss((lt - (SCENE - FADE)) / FADE)
+        cur = render_scene(si, lt)
+        nxt = render_scene(si + 1, lt - (SCENE - FADE))
+        return Image.blend(cur, nxt, a)
+    return render_scene(si, lt)
 
-SHOTS = [shot0, shot1, shot2, shot3, shot4, shot5, shot6, shot7]
 
-def frame_at(time_s):
-    """Render one frame at absolute time, with eased crossfades at shot cuts."""
-    idx = min(int(time_s // SHOT_LEN), NSHOTS - 1)
-    local = (time_s - idx * SHOT_LEN) / SHOT_LEN
-    img = SHOTS[idx](local)
-    # crossfade 0.5 s into the next shot
-    cut = SHOT_LEN - 0.5
-    if idx < NSHOTS - 1 and time_s % SHOT_LEN > cut:
-        a = ease_in_out(((time_s % SHOT_LEN) - cut) / 0.5)
-        nxt = SHOTS[idx + 1](0.0)
-        img = Image.blend(img, nxt, a)
-    # damped camera: slow push-in crop from the overscan frame
-    zoom = 1.0 + 0.03 * math.sin(time_s * 0.05)
-    cw, ch = int(VW * zoom), int(VH * zoom)
-    cx = (W - cw) // 2 + int(math.sin(time_s * 0.11) * 8)
-    cy = (H - ch) // 2 + int(math.cos(time_s * 0.09) * 6)
-    img = img.crop((cx, cy, cx + cw, cy + ch)).resize((VW, VH), Image.LANCZOS)
-    return img
-
-# ---------------------------------------------------------------- audio
-def synth_audio(path, dur=DUR, sr=44100):
-    """Original synth-pad drone + slow pentatonic arpeggio. No samples."""
-    n = int(sr * dur)
-    t = np.arange(n, dtype=np.float32) / sr
-    # one chord per shot (7.5 s each): Am9 Fmaj7 Cmaj7 Gadd9 Em7 Dm9 Fmaj7 Am9
-    chords = [
-        [110.0, 164.81, 220.0, 261.63, 329.63],   # Am9
-        [87.31, 174.61, 220.0, 261.63, 329.63],   # Fmaj7
-        [130.81, 196.0, 246.94, 329.63, 392.0],   # Cmaj7
-        [98.0, 196.0, 246.94, 293.66, 392.0],     # Gadd9
-        [82.41, 164.81, 196.0, 246.94, 311.13],   # Em7
-        [73.42, 146.83, 220.0, 261.63, 293.66],   # Dm9
-        [87.31, 174.61, 220.0, 261.63, 329.63],   # Fmaj7
-        [110.0, 164.81, 220.0, 261.63, 329.63],   # Am9
-    ]
-    mix = np.zeros(n, dtype=np.float32)
-    for ci, freqs in enumerate(chords):
-        start = int(ci * SHOT_LEN * sr)
-        end = min(int((ci + 1) * SHOT_LEN * sr) + int(0.8 * sr), n)
-        seg = np.arange(end - start, dtype=np.float32) / sr
-        env = np.minimum(1.0, seg / 1.2) * np.clip((end - start) / sr - seg, 0, 1) ** 0.5
-        env = np.clip(env, 0, 1) ** 1.5
-        for f in freqs:
-            for det, amp in [(0.0, 0.16), (0.4, 0.05), (-0.4, 0.05)]:
-                mix[start:end] += amp * env * np.sin(2 * np.pi * (f + det) * seg)
-                mix[start:end] += 0.04 * env * np.sin(2 * np.pi * (f * 2 + det) * seg)
-        # slow shimmer LFO on the pad
-        mix[start:end] *= (0.92 + 0.08 * np.sin(2 * np.pi * 0.11 * seg))
-    # pentatonic arpeggio plucks, one every 0.375 s
-    scale = [220.0, 261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 587.33]
-    rng = random.Random(99)
-    step = 0
-    tt = 0.5
-    while tt < dur - 0.5:
-        f = scale[rng.randrange(len(scale))]
-        s0 = int(tt * sr)
-        L = int(1.4 * sr)
-        seg = np.arange(min(L, n - s0), dtype=np.float32) / sr
-        pluck = np.exp(-seg * 3.2) * (np.sin(2 * np.pi * f * seg)
-                                      + 0.25 * np.sin(2 * np.pi * f * 2 * seg))
-        mix[s0:s0 + len(pluck)] += 0.11 * pluck
-        tt += 0.375 if step % 4 != 3 else 0.75
-        step += 1
-    # gentle fade in/out
-    fade = np.minimum(1.0, t / 2.0) * np.clip((dur - t) / 2.5, 0, 1)
-    mix *= fade
-    mix = mix / (np.max(np.abs(mix)) + 1e-9) * 0.85
-    stereo = np.stack([mix, mix], axis=1)
-    import wave
-    with wave.open(path, "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes((stereo * 32767).astype(np.int16).tobytes())
-    return path
-
-# ---------------------------------------------------------------- main
 def main():
-    out_dir = os.path.dirname(os.path.abspath(__file__))
-    audio = os.path.join(out_dir, "audio.wav")
-    video = os.path.join(out_dir, "video.mp4")
-    synth_audio(audio)
-    cmd = ["ffmpeg", "-v", "error", "-y",
-           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{VW}x{VH}",
-           "-r", str(FPS), "-i", "pipe:0",
-           "-i", audio,
-           "-vf", "scale=1080:1920:flags=lanczos",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
-           "-preset", "medium", "-movflags", "+faststart",
-           "-c:a", "aac", "-b:a", "128k", "-shortest", video]
+    global BASES
+    print("building scene bases ...", flush=True)
+    BASES = build_bases()
+    out_path = os.path.join(HERE, "video.mp4")
+    audio_path = os.path.join(HERE, "audio.wav")
+    if not os.path.exists(audio_path):
+        print("missing audio.wav — the pre-existing score is required",
+              file=sys.stderr)
+        return 1
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+        "-framerate", str(FPS), "-i", "-",
+        "-i", audio_path,
+        "-vf", "scale=1080:1920:flags=lanczos",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-r", str(FPS),
+        "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart", "-shortest", out_path,
+    ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    for i in range(NFRAMES):
-        img = frame_at(i / FPS)
-        proc.stdin.write(img.tobytes())
-        if i % 240 == 0:
-            print(f"frame {i}/{NFRAMES}", flush=True)
-    proc.stdin.close()
-    proc.wait()
+    try:
+        for f in range(FRAMES):
+            frame = render_frame(f)
+            proc.stdin.write(frame.convert("RGB").tobytes())
+            if f % 240 == 0:
+                print(f"frame {f}/{FRAMES}", flush=True)
+    finally:
+        proc.stdin.close()
+        proc.wait()
     if proc.returncode != 0:
-        sys.exit(f"ffmpeg failed with {proc.returncode}")
-    print("wrote", video)
+        print("ffmpeg failed", file=sys.stderr)
+        return 1
+    print(f"wrote {out_path}", flush=True)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
